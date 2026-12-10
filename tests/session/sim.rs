@@ -1334,6 +1334,29 @@ impl Program for JailProbe {
     }
 }
 
+/// Opens `name` with PCopen and exits with `v0 & v1`: all ones only when a
+/// failed call left -1 in both registers, 0 for a success.
+pub struct RegsProbe {
+    pub name: &'static [u8],
+    pub done: bool,
+}
+
+impl Program for RegsProbe {
+    fn step(&mut self, m: &mut Machine) -> Step {
+        if !self.done {
+            self.done = true;
+            let mut name = self.name.to_vec();
+            name.push(0);
+            m.write(Farmjob::NAME, &name);
+            m.set(A0, Farmjob::NAME);
+            m.set(A2, 0);
+            return brk(m, 0x8001_0000, 0, PC_OPEN);
+        }
+        let r = m.reg(V0) & m.reg(V1);
+        exit(m, 0x8001_0010, r)
+    }
+}
+
 pub struct Hang;
 
 impl Program for Hang {

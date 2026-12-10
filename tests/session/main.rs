@@ -360,6 +360,20 @@ async fn pcdrv_jail_refuses_escape() {
 }
 
 #[tokio::test]
+async fn pcdrv_failure_sets_v0_and_v1_to_minus_one() {
+    for (name, want) in [(&b"missing.txt"[..], u32::MAX), (b"about://", 0)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let probe = RegsProbe { name, done: false };
+        let (mut s, _) = attach(SimConfig::default(), Box::new(probe)).await;
+        let mut server = PcdrvServer::new(dir.path(), Quota::default()).expect("PCDRV server");
+        s.run(0x8001_0000, 0, 0x801f_fff0).await.expect("RUN");
+        let r = run_until_stop(&mut s, 5, Some(&mut server)).await;
+        // The about:// handle number is 3, so v0 & v1 is 0 on success.
+        assert_eq!(r.exit_code, Some(want), "{}", String::from_utf8_lossy(name));
+    }
+}
+
+#[tokio::test]
 async fn legacy_exit_reason_maps_to_exit_code() {
     let cfg = SimConfig {
         legacy_exit: true,
