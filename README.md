@@ -55,8 +55,8 @@ or `0x` hex.
   with its size, time, and average and peak rate, and one line per PCDRV
   open, close or failed call. With `-v`, which logs the link's traffic to
   stderr, the target's text goes to stdout a whole line at a time. It serves `break 0, 0x101..0x107` PCDRV calls
-  from `--pcdrv DIR`, jailed to that directory. With neither `--pcdrv` nor
-  `--pcdrv-net`, every PCDRV call fails with -1. The run ends when the
+  from `--pcdrv DIR`, jailed to that directory. With none of `--pcdrv`,
+  `--pcdrv-net` and `--guest-arg`, every PCDRV call fails with -1. The run ends when the
   program executes `break 4, 0`, with its exit code in `a0`.
 - `--pcdrv-net` (on `run` and `gdb`, with or without `--pcdrv`) lets
   `PCopen("tcp://HOST:PORT")` connect a TCP stream, 5 s connect timeout,
@@ -77,14 +77,16 @@ or `0x` hex.
   reads 0 at the end, starts at 0 on every open, and `PCwrite` is -1.
   Without `--guest-arg` the open is -1. Anything after `args://` is an
   unknown scheme.
-- `PCopen("about://")` always opens, read-only like `args://`, and reads
+- `PCopen("about://")` opens whenever one of `--pcdrv`, `--pcdrv-net` or
+  `--guest-arg` is given, read-only like `args://`, and reads
   `key=value` lines: `host=psxmon`, `version`, `files` (1 with `--pcdrv`,
   else 0), `schemes` (`about`, then `args` and `tcp` when on) and `probe`
   (`net` when `--pcdrv-net` is on, else empty).
 - A name is a scheme name only if the text before its first `://` is one or
   more letters, digits, `+`, `-` or `.`; `dir/a://b` is a file. Names
   starting with `probe:` other than `probe:net` are -1 and never files.
-  When a call fails, `v0` and `v1` are both -1.
+  When a call other than `PCinit` and `PCclose` fails, `v0` and `v1` are
+  both -1; those two answer in `v0` alone.
 - Programs can be PS-EXE, ELF, CPE or PSF, told apart by their magic. An ELF
   loads its PT_LOAD segments at their physical addresses, minus the header
   sections, and starts at `e_entry` with gp from `_gp`. A CPE loads its load

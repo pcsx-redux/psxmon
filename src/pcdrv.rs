@@ -461,7 +461,9 @@ impl PcdrvServer {
                 let want = usize::try_from(length).unwrap_or(usize::MAX);
                 let end = start.saturating_add(want).min(data.len());
                 let out = data.get(start..end).unwrap_or_default().to_vec();
-                *pos = u64::try_from(end).map_err(|_| PcdrvError::Range("PCread"))?;
+                // Past the end the position stays where a seek put it.
+                let n = u64::try_from(out.len()).map_err(|_| PcdrvError::Range("PCread"))?;
+                *pos = pos.saturating_add(n);
                 return Ok(out);
             }
         };
@@ -856,6 +858,11 @@ mod tests {
         assert_eq!(s.seek(fd, -100, 1).expect("clamps"), 0);
         assert_eq!(s.seek(fd, 2, 0).expect("set"), 2);
         assert_eq!(s.read(fd, 1).expect("read"), b"E");
+        // A read past the end leaves a seeked position alone.
+        assert_eq!(s.seek(fd, 100, 0).expect("past end"), 100);
+        assert_eq!(s.read(fd, 1).expect("read past end"), b"");
+        assert_eq!(s.seek(fd, 0, 1).expect("still there"), 100);
+        assert_eq!(s.seek(fd, 2, 0).expect("set"), 2);
         assert!(s.read(fd, MAX_READ_BYTES.saturating_add(1)).is_err());
         assert!(matches!(
             s.check_write(fd, 1),
