@@ -963,7 +963,7 @@ impl<T: Transport> Session<T> {
 
     /// Serve a PCDRV call the target made with `break 0, op`: arguments from
     /// its registers and memory, the result back in v0/v1 (v0 alone for init
-    /// and close), then resume past the break.
+    /// and close; v0 is -1 with v1 -1 on failure), then resume past the break.
     async fn serve_pcdrv(
         &mut self,
         op: u32,
@@ -994,7 +994,9 @@ impl<T: Transport> Session<T> {
         if op == PC_INIT || op == PC_CLOSE {
             self.set_reg(REG_V0, ret.cast_unsigned()).await?;
         } else {
-            self.set_reg(REG_V0, 0).await?;
+            // Failure is -1 in both; success is 0 and the result.
+            let v0 = if ret < 0 { u32::MAX } else { 0 };
+            self.set_reg(REG_V0, v0).await?;
             self.set_reg(REG_V1, ret.cast_unsigned()).await?;
         }
         // Past the break; PCs are 32-bit and wrap like the CPU's.

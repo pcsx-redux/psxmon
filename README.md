@@ -19,11 +19,13 @@ binary is a thin command line on top of it.
     psxmon run <file> --port DEV [--baud 115200] [--fast-reload RELOAD]
                       [--lz4 | --no-lz4] [--max-match 128] [--pcdrv DIR]
                       [--pcdrv-net [--pcdrv-net-allow HOST:PORT]...]
+                      [--guest-arg ARG]...
                       [--timeout SECS] [--detach] [--elf FILE] [--features N]
                       [-v]
     psxmon gdb [<file>] --port DEV [--baud 115200] [--fast-reload RELOAD]
                         [--listen 127.0.0.1:3333] [--no-lz4] [--pcdrv DIR]
                         [--pcdrv-net [--pcdrv-net-allow HOST:PORT]...]
+                        [--guest-arg ARG]...
                         [--real-step] [-v]
     psxmon ping --port DEV [--baud 115200]
     psxmon reset --port DEV
@@ -67,6 +69,22 @@ or `0x` hex.
   and `PCcreat` never does. `--pcdrv-net-allow HOST:PORT`, repeatable,
   limits connects to those targets, matched literally against what the
   program wrote.
+- `--guest-arg ARG` (on `run` and `gdb`, repeatable, with or without
+  `--pcdrv`) gives the program a command line. `PCopen("args://")` then
+  opens a read-only handle holding `argv`: the file name of the program
+  psxmon loaded (`PSX.EXE` if there is none), then each `--guest-arg` in
+  order, every entry followed by a NUL byte. It reads and seeks like a file,
+  reads 0 at the end, starts at 0 on every open, and `PCwrite` is -1.
+  Without `--guest-arg` the open is -1. Anything after `args://` is an
+  unknown scheme.
+- `PCopen("about://")` always opens, read-only like `args://`, and reads
+  `key=value` lines: `host=psxmon`, `version`, `files` (1 with `--pcdrv`,
+  else 0), `schemes` (`about`, then `args` and `tcp` when on) and `probe`
+  (`net` when `--pcdrv-net` is on, else empty).
+- A name is a scheme name only if the text before its first `://` is one or
+  more letters, digits, `+`, `-` or `.`; `dir/a://b` is a file. Names
+  starting with `probe:` other than `probe:net` are -1 and never files.
+  When a call fails, `v0` and `v1` are both -1.
 - Programs can be PS-EXE, ELF, CPE or PSF, told apart by their magic. An ELF
   loads its PT_LOAD segments at their physical addresses, minus the header
   sections, and starts at `e_entry` with gp from `_gp`. A CPE loads its load

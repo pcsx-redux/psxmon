@@ -9,6 +9,9 @@
 //! same handle space; reads on it never block. `probe:net` opens only when
 //! networking is enabled. Neither name, nor any other `scheme://` name, ever
 //! reaches the file system.
+//!
+//! `args://` opens the program's argument vector, and `about://` a short
+//! description of this host, both as read-only in-memory handles.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -99,22 +102,48 @@ enum Handle {
     File(OpenFile),
     Socket(TcpStream),
     Probe,
+    /// Read-only in-memory contents (`args://`, `about://`).
+    Buffer {
+        data: Vec<u8>,
+        pos: u64,
+    },
 }
 
 /// What a target-supplied name asks for.
 enum Target<'a> {
     File,
     Probe,
+    /// A `probe:` name other than `probe:net`: reserved, never a file.
+    BadProbe,
     Tcp(&'a str),
+    Args,
+    About,
     BadScheme(&'a str),
+}
+
+/// `scheme://...` where the scheme is one or more of ASCII letters, digits,
+/// `+`, `-` and `.`: the part before the first `://`. Anything else is a
+/// file name.
+fn scheme_of(text: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = text.split_once("://")?;
+    let ok = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    ok.then_some((scheme, rest))
 }
 
 fn classify(text: &str) -> Target<'_> {
     if text.as_bytes() == NET_PROBE {
         return Target::Probe;
     }
-    match text.split_once("://") {
+    if text.starts_with("probe:") {
+        return Target::BadProbe;
+    }
+    match scheme_of(text) {
         Some(("tcp", rest)) => Target::Tcp(rest),
+        Some(("args", "")) => Target::Args,
+        Some(("about", "")) => Target::About,
         Some((scheme, _)) => Target::BadScheme(scheme),
         None => Target::File,
     }
@@ -123,6 +152,7 @@ fn classify(text: &str) -> Target<'_> {
 pub struct PcdrvServer {
     base: Option<PathBuf>,
     net: NetPolicy,
+    args: Option<Vec<u8>>,
     files: BTreeMap<i32, Handle>,
     next_fd: i32,
     quota: Quota,
@@ -156,11 +186,13 @@ impl PcdrvServer {
     }
 
     /// A server with no file root: every file open fails, so only
-    /// `tcp://` and `probe:net` (once networking is enabled) can open.
+    /// `tcp://`, `probe:net` (once networking is enabled), `about://` and
+    /// `args://` (once arguments are set) can open.
     pub fn without_files(quota: Quota) -> Self {
         PcdrvServer {
             base: None,
             net: NetPolicy::default(),
+            args: None,
             files: BTreeMap::new(),
             next_fd: 3,
             quota,
@@ -172,6 +204,38 @@ impl PcdrvServer {
     /// Set which `tcp://` targets may be opened; off by default.
     pub fn set_net(&mut self, net: NetPolicy) {
         self.net = net;
+    }
+
+    /// Set the program's argument vector, served as `args://`: each entry
+    /// followed by a NUL byte. An empty vector turns `args://` off.
+    pub fn set_args(&mut self, argv: Vec<Vec<u8>>) {
+        self.args = (!argv.is_empty()).then(|| {
+            let mut data = Vec::new();
+            for arg in argv {
+                data.extend_from_slice(&arg);
+                data.push(0);
+            }
+            data
+        });
+    }
+
+    /// The contents of `about://`: `key=value` lines describing this host.
+    fn about(&self) -> Vec<u8> {
+        let mut schemes = vec!["about"];
+        if self.args.is_some() {
+            schemes.push("args");
+        }
+        if self.net.enabled {
+            schemes.push("tcp");
+        }
+        format!(
+            "host=psxmon\nversion={}\nfiles={}\nschemes={}\nprobe={}\n",
+            env!("CARGO_PKG_VERSION"),
+            u8::from(self.base.is_some()),
+            schemes.join(" "),
+            if self.net.enabled { "net" } else { "" },
+        )
+        .into_bytes()
     }
 
     pub fn base(&self) -> Option<&Path> {
@@ -257,8 +321,17 @@ impl PcdrvServer {
             Target::Tcp(target) => self
                 .connect(target)
                 .and_then(|stream| self.alloc(Handle::Socket(stream))),
+            Target::BadProbe => Err(PcdrvError::Net("unknown probe: name".into())),
+            Target::Args => match self.args.clone() {
+                Some(data) => self.alloc(Handle::Buffer { data, pos: 0 }),
+                None => Err(PcdrvError::Net("no program arguments (--guest-arg)".into())),
+            },
+            Target::About => {
+                let data = self.about();
+                self.alloc(Handle::Buffer { data, pos: 0 })
+            }
             Target::BadScheme(scheme) => Err(PcdrvError::Net(format!(
-                "unsupported scheme {scheme}:// (only tcp://)"
+                "unsupported scheme {scheme}:// (only tcp://, args://, about://)"
             ))),
         })
     }
@@ -266,7 +339,7 @@ impl PcdrvServer {
     /// PCcreat: create or truncate for reading and writing.
     pub fn create(&mut self, name: &[u8]) -> Result<i32, PcdrvError> {
         if !matches!(classify(&latin1(name)), Target::File) {
-            return Err(PcdrvError::Unsupported("PCcreat of a network name"));
+            return Err(PcdrvError::Unsupported("PCcreat of a non-file name"));
         }
         if self.created >= self.quota.file_count {
             return Err(PcdrvError::Quota(format!(
@@ -322,7 +395,9 @@ impl PcdrvServer {
         let f = match self.expect(handle)? {
             Handle::File(f) => f,
             Handle::Socket(_) => return Ok(()),
-            Handle::Probe => return Err(PcdrvError::Unsupported("PCwrite")),
+            Handle::Probe | Handle::Buffer { .. } => {
+                return Err(PcdrvError::Unsupported("PCwrite"));
+            }
         };
         if f.written.saturating_add(length) > quota.per_file_bytes {
             return Err(PcdrvError::Quota(format!(
@@ -354,7 +429,9 @@ impl PcdrvServer {
                 sent?;
                 return Ok(result);
             }
-            Handle::Probe => return Err(PcdrvError::Unsupported("PCwrite")),
+            Handle::Probe | Handle::Buffer { .. } => {
+                return Err(PcdrvError::Unsupported("PCwrite"));
+            }
         };
         f.file.seek(SeekFrom::Start(f.pos))?;
         f.file.write_all(data)?;
@@ -379,6 +456,14 @@ impl PcdrvServer {
             Handle::File(f) => f,
             Handle::Socket(stream) => return read_socket(stream, length),
             Handle::Probe => return Ok(Vec::new()),
+            Handle::Buffer { data, pos } => {
+                let start = usize::try_from(*pos).unwrap_or(usize::MAX).min(data.len());
+                let want = usize::try_from(length).unwrap_or(usize::MAX);
+                let end = start.saturating_add(want).min(data.len());
+                let out = data.get(start..end).unwrap_or_default().to_vec();
+                *pos = u64::try_from(end).map_err(|_| PcdrvError::Range("PCread"))?;
+                return Ok(out);
+            }
         };
         let mut out = Vec::new();
         f.file.seek(SeekFrom::Start(f.pos))?;
@@ -393,19 +478,21 @@ impl PcdrvServer {
 
     /// PClseek: whence 0 set, 1 current, 2 end; a negative result clamps to 0.
     pub fn seek(&mut self, handle: i32, offset: i32, whence: u32) -> Result<i32, PcdrvError> {
-        let Handle::File(f) = self.expect(handle)? else {
-            return Err(PcdrvError::Unsupported("PClseek"));
-        };
         let range = |_| PcdrvError::Range("PClseek position");
+        let (cur, end, slot) = match self.expect(handle)? {
+            Handle::File(f) => (f.pos, f.file.metadata()?.len(), &mut f.pos),
+            Handle::Buffer { data, pos } => (*pos, u64::try_from(data.len()).map_err(range)?, pos),
+            _ => return Err(PcdrvError::Unsupported("PClseek")),
+        };
         let base = match whence {
-            1 => i64::try_from(f.pos).map_err(range)?,
-            2 => i64::try_from(f.file.metadata()?.len()).map_err(range)?,
+            1 => i64::try_from(cur).map_err(range)?,
+            2 => i64::try_from(end).map_err(range)?,
             _ => 0,
         };
         let pos = base.saturating_add(i64::from(offset)).max(0);
         // The target gets the position back as an int.
         let result = i32::try_from(pos).map_err(range)?;
-        f.pos = u64::try_from(pos).map_err(range)?;
+        *slot = u64::try_from(pos).map_err(range)?;
         Ok(result)
     }
 
@@ -690,5 +777,136 @@ mod tests {
         assert!(parse_net_target("h:0x10").is_err());
         assert!(parse_net_target(":80").is_err());
         assert_eq!(parse_net_target("[::1]:80").expect("v6"), ("[::1]", 80));
+    }
+
+    fn plain(quota: Quota) -> PcdrvServer {
+        PcdrvServer::without_files(quota)
+    }
+
+    fn read_all(s: &mut PcdrvServer, fd: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let d = s.read(fd, 3).expect("buffer read");
+            if d.is_empty() {
+                return out;
+            }
+            out.extend(d);
+        }
+    }
+
+    fn scheme(t: &str) -> Option<&str> {
+        scheme_of(t).map(|(s, _)| s)
+    }
+
+    #[test]
+    fn scheme_grammar() {
+        assert_eq!(scheme("tcp://h:1"), Some("tcp"));
+        assert_eq!(scheme("a+b-c.d1://x"), Some("a+b-c.d1"));
+        assert_eq!(scheme("x://a://b"), Some("x"));
+        assert_eq!(scheme("dir/a://b"), None);
+        assert_eq!(scheme("://x"), None);
+        assert_eq!(scheme("a b://x"), None);
+        assert_eq!(scheme("a_b://x"), None);
+        assert_eq!(scheme("plain"), None);
+        assert_eq!(scheme("a:/b"), None);
+        assert!(matches!(classify("tcp://h:1"), Target::Tcp("h:1")));
+        assert!(matches!(classify("dir/a://b"), Target::File));
+        assert!(matches!(classify("://x"), Target::File));
+        assert!(matches!(classify("a b://x"), Target::File));
+        assert!(matches!(classify("udp://x"), Target::BadScheme("udp")));
+        assert!(matches!(classify("probe:net"), Target::Probe));
+        assert!(matches!(classify("probe:foo"), Target::BadProbe));
+        assert!(matches!(classify("probe:net2"), Target::BadProbe));
+        assert!(matches!(classify("probe://net"), Target::BadProbe));
+        assert!(matches!(classify("args://"), Target::Args));
+        assert!(matches!(classify("args://x"), Target::BadScheme("args")));
+        assert!(matches!(classify("about://"), Target::About));
+        assert!(matches!(classify("about://x"), Target::BadScheme("about")));
+    }
+
+    #[test]
+    fn non_scheme_names_are_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = PcdrvServer::new(dir.path(), Quota::default()).expect("server");
+        let fd = s.create(b"dir/a://b").expect("a file name");
+        assert_eq!(s.write(fd, b"hi").expect("write"), 2);
+        assert!(dir.path().join("dir/a:/b").is_file());
+        s.create(b"a b://x").expect("a file name");
+        assert!(s.open(b"dir/a://b", 0).is_ok());
+        std::fs::write(dir.path().join("probe:foo"), b"").expect("decoy");
+        assert!(s.open(b"probe:foo", 0).is_err(), "reserved, not a file");
+        assert!(s.create(b"probe:bar").is_err());
+        assert!(!dir.path().join("probe:bar").exists(), "never created");
+    }
+
+    #[test]
+    fn args_handle() {
+        let mut s = plain(Quota::default());
+        assert!(s.open(b"args://", 0).is_err(), "absent without args");
+        s.set_args(vec![b"A.EXE".to_vec(), b"-x".to_vec(), b"".to_vec()]);
+        let bytes: &[u8] = b"A.EXE\0-x\0\0";
+        let fd = s.open(b"args://", 0).expect("args open");
+        assert_eq!(s.read(fd, 4).expect("read"), &bytes[..4]);
+        assert_eq!(read_all(&mut s, fd), &bytes[4..]);
+        assert_eq!(s.read(fd, 4).expect("read at end"), b"");
+        assert_eq!(*bytes.last().expect("non-empty"), 0, "ends in NUL");
+        assert_eq!(s.seek(fd, 0, 2).expect("seek end"), 10);
+        assert_eq!(s.seek(fd, -4, 1).expect("seek back"), 6);
+        assert_eq!(s.read(fd, 100).expect("read tail"), &bytes[6..]);
+        assert_eq!(s.seek(fd, -100, 1).expect("clamps"), 0);
+        assert_eq!(s.seek(fd, 2, 0).expect("set"), 2);
+        assert_eq!(s.read(fd, 1).expect("read"), b"E");
+        assert!(s.read(fd, MAX_READ_BYTES.saturating_add(1)).is_err());
+        assert!(matches!(
+            s.check_write(fd, 1),
+            Err(PcdrvError::Unsupported(_))
+        ));
+        assert!(s.write(fd, b"x").is_err(), "read-only");
+        assert!(s.open(b"args://x", 0).is_err());
+        assert!(s.create(b"args://").is_err());
+        // A fresh handle starts at 0, independent of the first.
+        let again = s.open(b"args://", 0).expect("second open");
+        assert_ne!(again, fd);
+        assert_eq!(s.read(again, 5).expect("read"), b"A.EXE");
+        assert_eq!(s.close(fd), 0);
+        assert_eq!(s.read(again, 3).expect("unaffected"), b"\0-x");
+        s.set_args(Vec::new());
+        assert!(s.open(b"args://", 0).is_err(), "empty turns it off");
+    }
+
+    #[test]
+    fn about_handle() {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut s = plain(Quota::default());
+        let fd = s.open(b"about://", 0).expect("about always opens");
+        let want = format!("host=psxmon\nversion={version}\nfiles=0\nschemes=about\nprobe=\n");
+        assert_eq!(read_all(&mut s, fd), want.as_bytes());
+        assert_eq!(s.seek(fd, 0, 0).expect("rewind"), 0);
+        assert_eq!(s.read(fd, 4).expect("read"), b"host");
+        assert!(s.write(fd, b"x").is_err());
+        assert!(matches!(
+            s.check_write(fd, 1),
+            Err(PcdrvError::Unsupported(_))
+        ));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut full = PcdrvServer::new(dir.path(), Quota::default()).expect("server");
+        full.set_net(NetPolicy {
+            enabled: true,
+            allow: Vec::new(),
+        });
+        full.set_args(vec![b"P".to_vec()]);
+        let fd = full.open(b"about://", 0).expect("about opens");
+        let want =
+            format!("host=psxmon\nversion={version}\nfiles=1\nschemes=about args tcp\nprobe=net\n");
+        assert_eq!(read_all(&mut full, fd), want.as_bytes());
+        let fresh = full.open(b"about://", 0).expect("second open");
+        assert_eq!(full.read(fresh, 4).expect("from the start"), b"host");
+
+        assert!(s.create(b"about://").is_err());
+        assert!(full.create(b"about://").is_err());
+        assert!(full.open(b"about://x", 0).is_err());
+        let entries = std::fs::read_dir(dir.path()).expect("read dir").count();
+        assert_eq!(entries, 0, "no file created");
     }
 }
