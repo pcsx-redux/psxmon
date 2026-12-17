@@ -109,7 +109,9 @@ fn table_entry(base: usize, index: usize, size: usize) -> Result<usize, ExeError
 /// A PS-EXE, the way the reference host loads it: the file is padded with
 /// zeros to a 2 KiB multiple, the text is `t_size` bytes after the header
 /// (all of it when `t_size` is 0), loaded at `t_addr`; entry `pc0`, `gp0`,
-/// and `sp = s_addr + s_size` or [`DEFAULT_STACK`].
+/// and `sp = s_addr + s_size` or [`DEFAULT_STACK`]. A file longer than
+/// `t_size` is sent whole, as Redux loads it: some EXEs declare only an
+/// unpacker stub and carry the packed data after it.
 pub fn parse_ps_exe(file: &[u8]) -> Result<Image, ExeError> {
     let text = file.get(PS_EXE_HEADER_SIZE..).ok_or(ExeError::TooSmall)?;
     let padded = text
@@ -118,7 +120,7 @@ pub fn parse_ps_exe(file: &[u8]) -> Result<Image, ExeError> {
         .ok_or(ExeError::TooLarge("PS-EXE"))?;
     let size = match to_usize(rd32(file, 0x1c, "PS-EXE header")?, "t_size")? {
         0 => padded,
-        n => n.min(padded),
+        n => n.max(text.len()).min(padded),
     };
     let mut data = text
         .get(..size.min(text.len()))
@@ -721,6 +723,58 @@ mod tests {
         let img = parse(&file).expect("parse");
         assert_eq!(img.segments.first().map(|s| s.data.len()), Some(2048));
         assert_eq!(img.sp, 0x801f_0000);
+    }
+
+    /// A PS-EXE around `text` (not padded) with its `t_size` set to `t_size`.
+    fn ps_exe_with_t_size(text: &[u8], t_size: u32) -> Vec<u8> {
+        let mut file = build_ps_exe(&[], 0x8001_0000, 0x8001_0000, 0, 0).expect("build");
+        if let Some(field) = file.get_mut(0x1c..0x20) {
+            field.copy_from_slice(&t_size.to_le_bytes());
+        }
+        file.extend_from_slice(text);
+        file
+    }
+
+    fn ps_exe_text(file: &[u8]) -> Vec<u8> {
+        let img = parse(file).expect("parse");
+        img.segments.first().expect("one segment").data.clone()
+    }
+
+    #[test]
+    fn file_longer_than_t_size_is_sent_whole() {
+        let text: Vec<u8> = (0..0x1000u32).map(|i| (i % 251) as u8 + 1).collect();
+        let body = ps_exe_text(&ps_exe_with_t_size(&text, 0x12c));
+        assert_eq!(body, text);
+        // Not a 2 KiB multiple: the whole body, without padding.
+        let body = ps_exe_text(&ps_exe_with_t_size(&text[..0x900], 0x12c));
+        assert_eq!(body, text[..0x900]);
+    }
+
+    #[test]
+    fn t_size_equal_to_the_body_sends_the_body() {
+        let text = [7u8; 0x900];
+        let body = ps_exe_text(&ps_exe_with_t_size(&text, 0x900));
+        assert_eq!(body, text);
+    }
+
+    #[test]
+    fn t_size_longer_than_the_file_is_padded_up_to_2k() {
+        let text = [5u8; 0x900];
+        let body = ps_exe_text(&ps_exe_with_t_size(&text, 0xa00));
+        assert_eq!(body.len(), 0xa00);
+        assert_eq!(body.get(..0x900), Some(&text[..]));
+        assert!(body.get(0x900..).is_some_and(|t| t.iter().all(|&b| b == 0)));
+        let body = ps_exe_text(&ps_exe_with_t_size(&text, 0x10000));
+        assert_eq!(body.len(), 0x1000);
+    }
+
+    #[test]
+    fn t_size_zero_sends_the_padded_file() {
+        let text = [3u8; 0x900];
+        let body = ps_exe_text(&ps_exe_with_t_size(&text, 0));
+        assert_eq!(body.len(), 0x1000);
+        assert_eq!(body.get(..0x900), Some(&text[..]));
+        assert!(body.get(0x900..).is_some_and(|t| t.iter().all(|&b| b == 0)));
     }
 
     /// A little-endian MIPS ELF32 with the layout a nugget link produces:
