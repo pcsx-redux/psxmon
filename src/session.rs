@@ -43,6 +43,10 @@ const BULK: Duration = Duration::from_secs(5);
 /// overlaps the next transfers instead of idling the link. 4 x 8 KiB covers
 /// that timer at FT232H rates; 1 (no pipelining) otherwise.
 const PIPELINE: usize = 4;
+/// An unread limit under this makes [`RESYNC_ZEROS`] take many openings of
+/// the port, several seconds of them.
+const SMALL_LIMIT: usize = 500;
+
 /// Times a LOAD or WRITE_MEM is resent after the link lost or damaged a
 /// byte of it. A FIFO link with no flow control has been seen to drop about
 /// one host byte per megabyte.
@@ -88,6 +92,11 @@ pub enum SessionError {
 }
 
 pub type Result<T> = std::result::Result<T, SessionError>;
+
+/// A write given up because the port took no data.
+fn is_stall(e: &SessionError) -> bool {
+    matches!(e, SessionError::Io(e) if e.kind() == io::ErrorKind::TimedOut)
+}
 
 fn u32_len(n: usize, what: &'static str) -> Result<u32> {
     u32::try_from(n).map_err(|_| SessionError::TooLarge(what))
@@ -210,6 +219,9 @@ pub struct Session<T: Transport> {
     /// one of them could answer a later request, so only PING is sent
     /// until a PONG resynchronises the link.
     out_of_step: Option<String>,
+    /// Bytes have come in since the last PING: the console runs, and will
+    /// get to it. True before the first one, which goes to an empty port.
+    heard: bool,
     /// Set once the monitor has refused an LZ4 LOAD: [`Session::load`]
     /// sends plain LOAD frames for the rest of the session.
     pub lz4_refused: bool,
@@ -231,6 +243,7 @@ impl<T: Transport> Session<T> {
             hw: HwBreaks::default(),
             hw_live: false,
             ram_size: None,
+            heard: true,
             out_of_step: None,
             lz4_refused: false,
         }
@@ -301,8 +314,17 @@ impl<T: Transport> Session<T> {
             match timeout_at(deadline, self.io.read(&mut buf)).await {
                 Err(_) => {}
                 Ok(Ok(0)) => return Err(SessionError::Closed),
-                Ok(Ok(n)) => self.parser.feed(buf.get(..n).unwrap_or_default()),
-                Ok(Err(e)) => return Err(e.into()),
+                Ok(Ok(n)) => {
+                    self.heard = true;
+                    self.parser.feed(buf.get(..n).unwrap_or_default());
+                }
+                Ok(Err(e)) => {
+                    // The write given up may have cut a frame short.
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        self.out_of_step = Some("write".into());
+                    }
+                    return Err(e.into());
+                }
             }
         }
     }
@@ -342,10 +364,40 @@ impl<T: Transport> Session<T> {
     async fn ping_resync(&mut self, wait: Duration, payload: &[u16], resync: bool) -> Result<bool> {
         let deadline = deadline_after(wait);
         let mut resynced = !resync || !self.io.byte_stream();
+        // Nothing may be reading: keep what is sent to a port that has a
+        // limit on that under it. Not in a SET_BAUD window, which the
+        // monitor opened a moment ago and which closing the port would miss.
+        let limit = if resync || self.version.is_none() {
+            self.io.unread_limit()
+        } else {
+            None
+        };
+        let mut unread = 0;
+        let mut stalled = None;
         while Instant::now() < deadline {
-            self.send(PING, payload).await?;
+            // Two PINGs are the most that may wait, even with text coming in:
+            // a program can print and never read.
+            if limit.is_some() && (!self.heard || unread == 2) {
+                self.io.renew()?;
+                unread = 0;
+            }
+            unread = u32::saturating_add(unread, 1);
+            self.heard = false;
+            // A port that takes no data may start to once the console is on.
+            match timeout_at(deadline, self.send(PING, payload)).await {
+                Err(_) => break,
+                Ok(Err(e)) if is_stall(&e) => stalled = Some(e),
+                Ok(r) => r?,
+            }
             let slot = deadline.min(deadline_after(Duration::from_millis(500)));
-            if let Some(pong) = self.wait_frame(&[PONG], slot).await?
+            let reply = match self.wait_frame(&[PONG], slot).await {
+                Err(e) if is_stall(&e) => {
+                    stalled = Some(e);
+                    None
+                }
+                r => r?,
+            };
+            if let Some(pong) = reply
                 && pong.ok
             {
                 // Anything a lost reply left in flight came before the PONG.
@@ -361,14 +413,42 @@ impl<T: Transport> Session<T> {
                 }
                 return Ok(true);
             }
-            if !resynced && Instant::now() < deadline {
+            if !resynced && !(limit.is_some() && self.heard) && Instant::now() < deadline {
                 resynced = true;
                 link_log(&format!("no PONG: sending {RESYNC_ZEROS} zero bytes"));
-                self.io.write_all(&[0u8; RESYNC_ZEROS]).await?;
-                self.io.flush().await?;
+                // In small parts this takes longer than a session that was up
+                // waits; there a full-speed chip gets them in one go.
+                let part = limit.filter(|&n| self.version.is_none() || n >= SMALL_LIMIT);
+                match timeout_at(deadline, self.send_zeros(part)).await {
+                    Err(_) => break,
+                    Ok(Err(e)) if is_stall(&e) => stalled = Some(e),
+                    Ok(r) => r?,
+                }
             }
         }
-        Ok(false)
+        stalled.map_or(Ok(false), Err)
+    }
+
+    /// Send [`RESYNC_ZEROS`] zeros, no more than `limit` of them to one
+    /// opening of the port. A UART gets the time to send each part.
+    async fn send_zeros(&mut self, limit: Option<usize>) -> Result<()> {
+        let zeros = [0u8; RESYNC_ZEROS];
+        let Some(limit) = limit else {
+            self.io.write_all(&zeros).await?;
+            self.io.flush().await?;
+            return Ok(());
+        };
+        for part in zeros.chunks(limit.max(1)) {
+            self.io.renew()?;
+            self.io.write_all(part).await?;
+            self.io.flush().await?;
+            let bits = u32::try_from(part.len())
+                .unwrap_or(u32::MAX)
+                .saturating_mul(10);
+            let wire = f64::from(bits) / f64::from(self.io.baud_rate().max(1));
+            sleep(Duration::from_secs_f64(wire)).await;
+        }
+        Ok(())
     }
 
     /// Attach at the first of `rates` where the monitor answers PING: the
