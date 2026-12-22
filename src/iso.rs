@@ -37,7 +37,7 @@ const TERMINATOR_LBA: u32 = 17;
 const PATH_TABLE_LBA: u32 = 18;
 const ROOT_LBA: u32 = 22;
 const FILE_LBA: u32 = 23;
-/// Path table: one record for the root, 8 bytes + name `\x01` + pad.
+/// Path table: one record for the root, 8 bytes + name `\0` + pad.
 const PATH_TABLE_SIZE: u32 = 10;
 /// MSF minutes are BCD, so the last addressable frame is 99:59:74.
 const MAX_FRAMES: u32 = 100 * 60 * 75;
@@ -310,7 +310,7 @@ fn path_table(big_endian: bool) -> [u8; SECTOR_DATA] {
         parent.to_le_bytes()
     };
     b[6..8].copy_from_slice(&parent);
-    b[8] = 1;
+    // b[8] is the name: 0, which is how ISO9660 names the root here.
     b
 }
 
@@ -448,6 +448,11 @@ mod tests {
         assert_eq!(&data(16)[8..19], b"PLAYSTATION");
         assert_eq!(&data(16)[80..88], &[26, 0, 0, 0, 0, 0, 0, 26]);
         assert_eq!(&data(17)[..7], b"\xffCD001\x01");
+        let le = [1, 0, 22, 0, 0, 0, 1, 0, 0, 0];
+        let be = [1, 0, 0, 0, 0, 22, 0, 1, 0, 0];
+        for (lba, table) in [(18, le), (19, le), (20, be), (21, be)] {
+            assert_eq!(&data(lba)[..10], &table, "path table at {lba}");
+        }
         assert_eq!(&data(22)[96 + 33..96 + 42], b"PSX.EXE;1");
         assert_eq!(&data(25)[..5000 - 4096], &exe[4096..]);
         assert!(data(25)[5000 - 4096..].iter().all(|&b| b == 0));

@@ -1,7 +1,9 @@
-//! `iso::build` against PCSX-Redux's exe2iso, byte for byte. The oracle is
-//! a local build; without it (as in CI) the comparisons are skipped.
+//! `iso::build` against PCSX-Redux's exe2iso, byte for byte. `EXE2ISO`
+//! names the exe2iso to run; without it (as in CI) the comparisons are
+//! skipped.
 
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
@@ -13,7 +15,9 @@ type Res<T> = Result<T, Box<dyn Error>>;
 /// A case: its name, the PS-EXE, and the license file if any.
 type Case<'a> = (&'a str, Vec<u8>, Option<&'a [u8]>);
 
-const ORACLE: &str = "/home/pixel/sources/pcsx-redux/bins/Release/exe2iso";
+fn exe2iso() -> Option<OsString> {
+    std::env::var_os("EXE2ISO")
+}
 
 /// Deterministic filler bytes (xorshift32).
 fn noise(len: usize, seed: u32) -> Vec<u8> {
@@ -38,11 +42,11 @@ fn ps_exe(text_len: usize, seed: u32) -> Res<Vec<u8>> {
     )?)
 }
 
-fn oracle(dir: &Path, exe: &[u8], license: Option<&[u8]>, pad: bool) -> Res<Vec<u8>> {
+fn oracle(tool: &OsStr, dir: &Path, exe: &[u8], license: Option<&[u8]>, pad: bool) -> Res<Vec<u8>> {
     let exe_path = dir.join("in.ps-exe");
     let out = dir.join("oracle.bin");
     std::fs::write(&exe_path, exe)?;
-    let mut cmd = Command::new(ORACLE);
+    let mut cmd = Command::new(tool);
     cmd.arg(&exe_path);
     if let Some(l) = license {
         let p = dir.join("license.dat");
@@ -67,10 +71,10 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 
 #[test]
 fn mkdisc_matches_exe2iso() -> Res<()> {
-    if !Path::new(ORACLE).exists() {
-        println!("mkdisc_oracle: SKIP, no exe2iso at {ORACLE}");
+    let Some(tool) = exe2iso() else {
+        println!("mkdisc_oracle: SKIP, EXE2ISO is not set");
         return Ok(());
-    }
+    };
     let dir = tempfile::tempdir().expect("tempdir");
 
     let mut sdk = noise(16 * 2336, 7);
@@ -108,7 +112,7 @@ fn mkdisc_matches_exe2iso() -> Res<()> {
     let mut compared = 0u32;
     for (name, exe, license) in &cases {
         for pad in [true, false] {
-            let want = oracle(dir.path(), exe, *license, pad)?;
+            let want = oracle(&tool, dir.path(), exe, *license, pad)?;
             let got = iso::build(exe, *license, pad).expect("build");
             assert_eq!(
                 first_difference(&got, &want),
@@ -152,8 +156,8 @@ fn mkdisc_cli_writes_bin_and_cue() -> Res<()> {
         cue,
         "FILE \"disc.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
     );
-    if Path::new(ORACLE).exists() {
-        assert_eq!(got, oracle(dir.path(), &exe, None, false)?);
+    if let Some(tool) = exe2iso() {
+        assert_eq!(got, oracle(&tool, dir.path(), &exe, None, false)?);
         println!("mkdisc_oracle: cli --no-pad: {} bytes identical", got.len());
     }
     Ok(())
