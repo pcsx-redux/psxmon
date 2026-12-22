@@ -56,8 +56,9 @@ struct Link {
     /// `tcp://HOST:PORT`) for a TCP link such as PCSX-Redux's SIO1 server;
     /// or `atcons[:BASE]` for the DTL-H2700's ISA card (base 0x1340 by
     /// default; x86 Linux, root). Left out (and no `PSXMON_PORT`), every
-    /// FTDI USB serial port is PINGed at --baud and the one that answers is
-    /// used; no other kind of port is opened.
+    /// FTDI USB serial port is PINGed at --baud, then every Pico-Dev if
+    /// none answers, and the one that answers is used; no other kind of
+    /// port is opened.
     #[arg(long, env = "PSXMON_PORT")]
     port: Option<String>,
     /// Line rate the monitor listens at after boot (not used on TCP or
@@ -68,7 +69,8 @@ struct Link {
     /// nominal; the host uses the true rate, 235200 and 423360).
     #[arg(long, value_name = "RELOAD")]
     fast_reload: Option<u16>,
-    /// Seconds to PING for before giving up on the monitor.
+    /// Seconds to PING for before giving up on the monitor (with no --port,
+    /// on the FTDI ports and then on the Pico-Devs).
     #[arg(long, value_name = "SECS", default_value_t = 5.0)]
     attach_timeout: f64,
     /// Log to stderr: the rates tried and their outcome, and on a serial
