@@ -64,7 +64,7 @@ fn usb_ports(ports: &[SerialPortInfo], wanted: impl Fn(&UsbPortInfo) -> bool) ->
         .collect();
     names.sort();
     names.dedup();
-    // macOS lists a device twice; the `tty` name waits for carrier detect.
+    // macOS lists a device under both names: keep one, or it answers twice.
     let all = names.clone();
     names.retain(|n| match n.strip_prefix("/dev/tty.") {
         Some(dev) => !all.contains(&format!("/dev/cu.{dev}")),
