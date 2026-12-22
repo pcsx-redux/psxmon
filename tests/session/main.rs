@@ -7,7 +7,11 @@ mod sim;
 
 mod crash;
 
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use psxmon::exe;
@@ -1002,4 +1006,111 @@ async fn resends_give_up_on_a_link_that_keeps_failing() {
         .filter(|&&t| t == LOAD)
         .count();
     assert_eq!(loads, 4, "the first try and three resends");
+}
+
+/// A port nobody answers on that may hold two unread PINGs, with a program
+/// printing on it. `stuck` is a reopen that never returns.
+struct Unread {
+    waiting: usize,
+    most: Arc<AtomicUsize>,
+    text: bool,
+    stuck: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+    hang: bool,
+}
+
+impl tokio::io::AsyncRead for Unread {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !std::mem::take(&mut self.text) {
+            return Poll::Pending;
+        }
+        buf.put_slice(b"x");
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for Unread {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.waiting = self.waiting.saturating_add(1);
+        self.text = true;
+        self.most.fetch_max(self.waiting, Ordering::Relaxed);
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Transport for Unread {
+    fn set_baud_rate(&mut self, _: u32) -> io::Result<()> {
+        Ok(())
+    }
+    fn baud_rate(&self) -> u32 {
+        115_200
+    }
+    fn unread_limit(&self) -> Option<usize> {
+        Some(500)
+    }
+    fn renew(&mut self) -> io::Result<Option<psxmon::transport::Renewal>> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        if self.hang {
+            self.stuck = Some(done);
+        } else {
+            self.waiting = 0;
+            let _ = done.send(Ok(()));
+        }
+        Ok(Some(wait))
+    }
+}
+
+fn unread(hang: bool) -> (Session<Unread>, Arc<AtomicUsize>) {
+    let most = Arc::new(AtomicUsize::new(0));
+    let io = Unread {
+        waiting: 0,
+        most: most.clone(),
+        text: false,
+        stuck: None,
+        hang,
+    };
+    (Session::new(io), most)
+}
+
+/// Two PINGs may wait on such a port, also when they came from two calls.
+#[tokio::test]
+async fn unread_pings_are_counted_across_calls() {
+    let (mut s, most) = unread(false);
+    for _ in 0..3 {
+        assert!(
+            !s.probe_ping(Duration::from_millis(700))
+                .await
+                .is_ok_and(|up| up)
+        );
+    }
+    assert_eq!(most.load(Ordering::Relaxed), 2);
+}
+
+/// A reopen that hangs ends with the caller's deadline and holds up nothing
+/// else on the same thread.
+#[tokio::test]
+async fn a_stuck_reopen_keeps_the_deadline() {
+    let (mut s, _) = unread(true);
+    let start = Instant::now();
+    let tick = async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        start.elapsed()
+    };
+    let (r, at) = tokio::join!(s.probe_ping(Duration::from_millis(1500)), tick);
+    assert!(matches!(r, Ok(false)));
+    assert!(at < Duration::from_millis(1450), "{at:?}");
+    assert!(start.elapsed() < Duration::from_millis(2500));
 }

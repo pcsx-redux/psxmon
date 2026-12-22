@@ -222,6 +222,8 @@ pub struct Session<T: Transport> {
     /// Bytes have come in since the last PING: the console runs, and will
     /// get to it. True before the first one, which goes to an empty port.
     heard: bool,
+    /// PINGs sent since the port was last emptied or the monitor answered.
+    unread: u32,
     /// Set once the monitor has refused an LZ4 LOAD: [`Session::load`]
     /// sends plain LOAD frames for the rest of the session.
     pub lz4_refused: bool,
@@ -244,6 +246,7 @@ impl<T: Transport> Session<T> {
             hw_live: false,
             ram_size: None,
             heard: true,
+            unread: 0,
             out_of_step: None,
             lz4_refused: false,
         }
@@ -372,16 +375,17 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
-        let mut unread = 0;
         let mut stalled = None;
         while Instant::now() < deadline {
             // Two PINGs are the most that may wait, even with text coming in:
             // a program can print and never read.
-            if limit.is_some() && (!self.heard || unread == 2) {
-                self.io.renew()?;
-                unread = 0;
+            if limit.is_some() && (!self.heard || self.unread >= 2) {
+                match timeout_at(deadline, self.renew()).await {
+                    Err(_) => break,
+                    Ok(r) => r?,
+                }
             }
-            unread = u32::saturating_add(unread, 1);
+            self.unread = self.unread.saturating_add(1);
             self.heard = false;
             // A port that takes no data may start to once the console is on.
             match timeout_at(deadline, self.send(PING, payload)).await {
@@ -402,6 +406,7 @@ impl<T: Transport> Session<T> {
             {
                 // Anything a lost reply left in flight came before the PONG.
                 self.out_of_step = None;
+                self.unread = 0;
                 if let Some(&v) = pong.words.first() {
                     self.version = Some(v);
                 }
@@ -429,6 +434,15 @@ impl<T: Transport> Session<T> {
         stalled.map_or(Ok(false), Err)
     }
 
+    /// [`Transport::renew`], done when the port is open again.
+    async fn renew(&mut self) -> Result<()> {
+        if let Some(done) = self.io.renew()? {
+            done.await.map_err(|_| SessionError::Closed)??;
+        }
+        self.unread = 0;
+        Ok(())
+    }
+
     /// Send [`RESYNC_ZEROS`] zeros, no more than `limit` of them to one
     /// opening of the port. A UART gets the time to send each part.
     async fn send_zeros(&mut self, limit: Option<usize>) -> Result<()> {
@@ -439,7 +453,7 @@ impl<T: Transport> Session<T> {
             return Ok(());
         };
         for part in zeros.chunks(limit.max(1)) {
-            self.io.renew()?;
+            self.renew().await?;
             self.io.write_all(part).await?;
             self.io.flush().await?;
             let bits = u32::try_from(part.len())

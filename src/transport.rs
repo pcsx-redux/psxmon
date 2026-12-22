@@ -78,10 +78,15 @@ pub trait Transport: AsyncRead + AsyncWrite + Unpin + Send {
     }
     /// Drop what the far end has not read, and start again from an empty
     /// port. Only does something where [`Transport::unread_limit`] is set.
-    fn renew(&mut self) -> io::Result<()> {
-        Ok(())
+    /// Opening a port can block, so the result comes later; None when there
+    /// is nothing to wait for.
+    fn renew(&mut self) -> io::Result<Option<Renewal>> {
+        Ok(None)
     }
 }
+
+/// Resolves once [`Transport::renew`] is done.
+pub type Renewal = oneshot::Receiver<io::Result<()>>;
 
 /// How long the I/O thread blocks in one read before it looks at its
 /// command queue again: the most a write waits on an idle link.
@@ -141,9 +146,12 @@ fn unread_limit_of(_path: &str) -> Option<usize> {
 const REOPEN_TRIES: u32 = 5;
 const REOPEN_PAUSE: Duration = Duration::from_millis(50);
 
+/// How long dropping the transport waits for a reopen that is under way.
+const REOPEN_CLOSING: Duration = Duration::from_secs(2);
+
 enum Cmd {
     /// Close the port and open the named one at this rate.
-    Reopen(String, u32, std_mpsc::Sender<io::Result<()>>),
+    Reopen(String, u32, oneshot::Sender<io::Result<()>>),
     Write(Vec<u8>),
     Flush(oneshot::Sender<()>),
     SetBaud(u32, std_mpsc::Sender<io::Result<()>>),
@@ -165,6 +173,8 @@ pub struct SerialTransport {
     thread: Option<JoinHandle<()>>,
     /// Set when the session is gone: the thread stops waiting on writes.
     closing: Arc<AtomicBool>,
+    /// Set while the thread is reopening the port, which may never return.
+    reopening: Arc<AtomicBool>,
     baud: u32,
     /// The port's name and [`Transport::unread_limit`], where it has one.
     limited: Option<(String, usize)>,
@@ -216,11 +226,13 @@ impl SerialTransport {
         let (tx, rx) = mpsc::unbounded_channel();
         let (cmd, cmds) = std_mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
+        let reopening = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new()
             .name("serial-io".into())
             .spawn({
                 let closing = Arc::clone(&closing);
-                move || io_thread(port, &tx, &cmds, &closing)
+                let reopening = Arc::clone(&reopening);
+                move || io_thread(port, &tx, &cmds, &closing, &reopening)
             })?;
         Ok(SerialTransport {
             rx,
@@ -230,6 +242,7 @@ impl SerialTransport {
             flush: None,
             thread: Some(thread),
             closing,
+            reopening,
             baud,
             limited: None,
             _timer: FineTimer::new(),
@@ -435,6 +448,7 @@ fn io_thread(
     tx: &mpsc::UnboundedSender<io::Result<Vec<u8>>>,
     cmds: &std_mpsc::Receiver<Cmd>,
     closing: &AtomicBool,
+    reopening: &AtomicBool,
 ) {
     let mut buf = vec![0u8; 4096];
     let mut stalled = false;
@@ -468,6 +482,7 @@ fn io_thread(
                         }
                     };
                     stalled = false;
+                    reopening.store(false, Ordering::Relaxed);
                     let _ = done.send(Ok(()));
                 }
                 Ok(Cmd::SetBaud(baud, done)) => {
@@ -498,6 +513,15 @@ impl Drop for SerialTransport {
         self.closing.store(true, Ordering::Relaxed);
         self.cmd = None;
         if let Some(t) = self.thread.take() {
+            // An open that hangs must not hang the caller too: leave that
+            // thread behind. It closes the port if it ever gets it.
+            let limit = Instant::now().checked_add(REOPEN_CLOSING);
+            while self.reopening.load(Ordering::Relaxed) && !t.is_finished() {
+                if limit.is_none_or(|l| Instant::now() >= l) {
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
             let _ = t.join();
         }
     }
@@ -523,13 +547,14 @@ impl Transport for SerialTransport {
         self.limited.as_ref().map(|(_, n)| *n)
     }
 
-    fn renew(&mut self) -> io::Result<()> {
+    fn renew(&mut self) -> io::Result<Option<Renewal>> {
         let Some((path, _)) = &self.limited else {
-            return Ok(());
+            return Ok(None);
         };
-        let (done, wait) = std_mpsc::channel();
+        let (done, wait) = oneshot::channel();
+        self.reopening.store(true, Ordering::Relaxed);
         self.command(Cmd::Reopen(path.clone(), self.baud, done))?;
-        wait.recv().map_err(|_| closed())?
+        Ok(Some(wait))
     }
 }
 
@@ -569,7 +594,8 @@ impl AsyncWrite for SerialTransport {
         Poll::Ready(self.command(Cmd::Write(buf.to_vec())).map(|()| buf.len()))
     }
 
-    /// Ready once the I/O thread has handed every earlier write to the OS.
+    /// Ready once the I/O thread has handed every earlier write to the OS, or
+    /// given it up: the next read then fails with the reason.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if this.flush.is_none() {
@@ -738,7 +764,7 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
         (**self).unread_limit()
     }
 
-    fn renew(&mut self) -> io::Result<()> {
+    fn renew(&mut self) -> io::Result<Option<Renewal>> {
         (**self).renew()
     }
 }
