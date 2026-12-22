@@ -46,6 +46,12 @@ pub enum ProbeError {
     )]
     NoCandidate,
     #[error(
+        "{} is a Pico, and at {PICO_RESET_BAUD} baud opening it would reboot it into its \
+         bootloader, so it was left alone; pass another --baud",
+        .0.join(", ")
+    )]
+    PicoAtResetBaud(Vec<String>),
+    #[error(
         "no PONG at {baud} baud on any port tried ({}); check the console is on and \
          the monitor running, pass --baud if it listens at another rate, or --port DEV",
         .tried.join(", ")
@@ -153,7 +159,17 @@ async fn ping_port(name: String, baud: u32, wait: Duration) -> (String, Outcome)
 /// [`candidates`] for up to `wait`.
 pub async fn find(baud: u32, wait: Duration) -> Result<String, ProbeError> {
     let ports = serialport::available_ports().map_err(|e| ProbeError::List(e.to_string()))?;
-    find_among(&candidates(&ports, baud), baud, wait).await
+    let found = find_among(&candidates(&ports, baud), baud, wait).await;
+    found.map_err(|e| name_skipped_pico(e, &ports, baud))
+}
+
+/// With no other port to try, say which Pico was not opened and why.
+fn name_skipped_pico(e: ProbeError, ports: &[SerialPortInfo], baud: u32) -> ProbeError {
+    let picos = usb_ports(ports, |u| (u.vid, u.pid) == PICO_ID);
+    if e == ProbeError::NoCandidate && baud == PICO_RESET_BAUD && !picos.is_empty() {
+        return ProbeError::PicoAtResetBaud(picos);
+    }
+    e
 }
 
 async fn find_among(
@@ -290,6 +306,11 @@ mod tests {
     #[test]
     fn no_candidates_and_no_answer_are_different_errors() {
         assert_eq!(choose(115200, &[]), Err(ProbeError::NoCandidate));
+        let pico = [usb("/dev/ttyACM0", 0x2e8a, 0x000a)];
+        let skipped = name_skipped_pico(ProbeError::NoCandidate, &pico, 1200);
+        assert!(skipped.to_string().contains("/dev/ttyACM0 is a Pico"));
+        let none = name_skipped_pico(ProbeError::NoCandidate, &[], 1200);
+        assert_eq!(none, ProbeError::NoCandidate);
         let res = [
             r("/dev/ttyUSB0", Outcome::Silent),
             r("/dev/ttyUSB1", Outcome::Failed("Permission denied".into())),
