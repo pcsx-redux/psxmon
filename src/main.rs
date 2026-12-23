@@ -104,6 +104,10 @@ struct RunArgs {
     /// repeatable.
     #[arg(long, value_name = "HOST:PORT", requires = "pcdrv_net", value_parser = net_target)]
     pcdrv_net_allow: Vec<String>,
+    /// Give the program this argument, readable as PCopen("args://");
+    /// repeatable. The first argument the program sees is its own file name.
+    #[arg(long, value_name = "ARG")]
+    guest_arg: Vec<String>,
     /// Seconds to let the program run. Without it, run until the program
     /// exits or stops, or psxmon is interrupted.
     #[arg(long, value_name = "SECS")]
@@ -150,6 +154,10 @@ struct GdbArgs {
     /// repeatable.
     #[arg(long, value_name = "HOST:PORT", requires = "pcdrv_net", value_parser = net_target)]
     pcdrv_net_allow: Vec<String>,
+    /// Give the program this argument, readable as PCopen("args://");
+    /// repeatable. The first argument the program sees is its own file name.
+    #[arg(long, value_name = "ARG")]
+    guest_arg: Vec<String>,
     /// Run every single step on the target (plant a break, CONT, stop)
     /// instead of simulating it on the host where possible. Also set by
     /// PSXMON_STEP_SIM=0.
@@ -495,22 +503,33 @@ fn net_target(text: &str) -> std::result::Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// The PCDRV server `--pcdrv` and `--pcdrv-net` ask for, if any.
+/// The PCDRV server `--pcdrv`, `--pcdrv-net` and `--guest-arg` ask for, if
+/// any. `program` is the executable psxmon loads, for `argv[0]`.
 fn pcdrv_server(
     dir: Option<PathBuf>,
     net: bool,
     allow: Vec<String>,
+    program: Option<&Path>,
+    guest_args: Vec<String>,
 ) -> Result<Option<PcdrvServer>> {
     let mut server = match dir {
         Some(dir) => PcdrvServer::new(&dir, Quota::default())
             .with_context(|| format!("PCDRV dir {}", dir.display()))?,
-        None if net => PcdrvServer::without_files(Quota::default()),
+        None if net || !guest_args.is_empty() => PcdrvServer::without_files(Quota::default()),
         None => return Ok(None),
     };
     server.set_net(NetPolicy {
         enabled: net,
         allow,
     });
+    if !guest_args.is_empty() {
+        let name = program
+            .and_then(Path::file_name)
+            .map_or_else(|| b"PSX.EXE".to_vec(), |n| n.as_encoded_bytes().to_vec());
+        let mut argv = vec![name];
+        argv.extend(guest_args.into_iter().map(String::into_bytes));
+        server.set_args(argv);
+    }
     Ok(Some(server))
 }
 
@@ -524,6 +543,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         pcdrv,
         pcdrv_net,
         pcdrv_net_allow,
+        guest_arg,
         timeout,
         detach,
         elf,
@@ -538,7 +558,7 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     }
     let image = exe::load(&file).with_context(|| format!("loading {}", file.display()))?;
     let syms = symbols(elf.as_deref(), &file)?;
-    let mut server = pcdrv_server(pcdrv, pcdrv_net, pcdrv_net_allow)?;
+    let mut server = pcdrv_server(pcdrv, pcdrv_net, pcdrv_net_allow, Some(&file), guest_arg)?;
     let mut s = attach(&link).await?;
     s.verbose = verbose;
     let opts = LoadOptions {
@@ -822,6 +842,7 @@ fn gdb(args: GdbArgs) -> Result<ExitCode> {
         pcdrv,
         pcdrv_net,
         pcdrv_net_allow,
+        guest_arg,
         real_step,
     } = args;
     let verbose = link.verbose;
@@ -832,7 +853,13 @@ fn gdb(args: GdbArgs) -> Result<ExitCode> {
         .as_ref()
         .map(|f| exe::load(f).with_context(|| format!("loading {}", f.display())))
         .transpose()?;
-    let server = pcdrv_server(pcdrv, pcdrv_net, pcdrv_net_allow)?;
+    let server = pcdrv_server(
+        pcdrv,
+        pcdrv_net,
+        pcdrv_net_allow,
+        file.as_deref(),
+        guest_arg,
+    )?;
     // Bind first, so a busy port fails before the target is touched.
     let listener =
         std::net::TcpListener::bind(&listen).with_context(|| format!("listening on {listen}"))?;
