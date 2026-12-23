@@ -156,9 +156,13 @@ device, usually through the `dialout` or `uucp` group.
 
 With no `--port` and no `PSXMON_PORT`, psxmon PINGs every FTDI USB serial
 port (vendor 0403) at `--baud` and uses the one the monitor answers on,
-saying which on stderr. Other ports are never opened: opening one toggles
+saying which on stderr. If none answers it tries every Pico-Dev (USB id
+2e8a:000a). That id is the Pico SDK's default, so another RP2040 board whose
+firmware keeps it gets the PINGs too; pass `--port` if one of yours must not.
+Other ports are never opened: opening one toggles
 DTR, which resets an Arduino or drops an ESP32 into its bootloader. It
-fails if no FTDI port answers, or lists the ports if more than one does.
+fails if no port answers, or lists the ports if more than one FTDI port, or
+more than one Pico-Dev, does.
 A monitor left at a faster rate is not found this way; pass `--port`.
 Other adapters (CP210x, PL2303, CH340) need `--port`.
 
