@@ -5,7 +5,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
@@ -146,7 +146,8 @@ fn unread_limit_of(_path: &str) -> Option<usize> {
 const REOPEN_TRIES: u32 = 5;
 const REOPEN_PAUSE: Duration = Duration::from_millis(50);
 
-/// How long dropping the transport waits for a reopen that is under way.
+/// How long dropping the transport, or changing its rate, waits for a reopen
+/// that is under way.
 const REOPEN_CLOSING: Duration = Duration::from_secs(2);
 
 enum Cmd {
@@ -173,8 +174,8 @@ pub struct SerialTransport {
     thread: Option<JoinHandle<()>>,
     /// Set when the session is gone: the thread stops waiting on writes.
     closing: Arc<AtomicBool>,
-    /// Set while the thread is reopening the port, which may never return.
-    reopening: Arc<AtomicBool>,
+    /// The reopens asked for and not done yet. One may never return.
+    reopening: Arc<AtomicUsize>,
     baud: u32,
     /// The port's name and [`Transport::unread_limit`], where it has one.
     limited: Option<(String, usize)>,
@@ -194,6 +195,9 @@ fn partial_writes(port: &serialport::TTYPort) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Opens the named port at a rate.
+type Opener = fn(&str, u32) -> io::Result<Box<dyn SerialPort>>;
 
 fn open_port(path: &str, baud: u32) -> io::Result<Box<dyn SerialPort>> {
     let port = serialport::new(path, baud)
@@ -223,16 +227,21 @@ impl SerialTransport {
 
     /// Run a session over an open port whose read timeout is short.
     pub fn from_port(port: Box<dyn SerialPort>, baud: u32) -> io::Result<Self> {
+        Self::with_opener(port, baud, open_port)
+    }
+
+    /// [`SerialTransport::from_port`], reopening the port with `open`.
+    fn with_opener(port: Box<dyn SerialPort>, baud: u32, open: Opener) -> io::Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (cmd, cmds) = std_mpsc::channel();
         let closing = Arc::new(AtomicBool::new(false));
-        let reopening = Arc::new(AtomicBool::new(false));
+        let reopening = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::Builder::new()
             .name("serial-io".into())
             .spawn({
                 let closing = Arc::clone(&closing);
                 let reopening = Arc::clone(&reopening);
-                move || io_thread(port, &tx, &cmds, &closing, &reopening)
+                move || io_thread(port, &tx, &cmds, &closing, &reopening, open)
             })?;
         Ok(SerialTransport {
             rx,
@@ -448,7 +457,8 @@ fn io_thread(
     tx: &mpsc::UnboundedSender<io::Result<Vec<u8>>>,
     cmds: &std_mpsc::Receiver<Cmd>,
     closing: &AtomicBool,
-    reopening: &AtomicBool,
+    reopening: &AtomicUsize,
+    open: Opener,
 ) {
     let mut buf = vec![0u8; 4096];
     let mut stalled = false;
@@ -469,7 +479,7 @@ fn io_thread(
                     let mut tries = REOPEN_TRIES;
                     let opened = loop {
                         tries = tries.saturating_sub(1);
-                        match open_port(&path, baud) {
+                        match open(&path, baud) {
                             Err(_) if tries > 0 => std::thread::sleep(REOPEN_PAUSE),
                             r => break r,
                         }
@@ -482,7 +492,7 @@ fn io_thread(
                         }
                     };
                     stalled = false;
-                    reopening.store(false, Ordering::Relaxed);
+                    reopening.fetch_sub(1, Ordering::Relaxed);
                     let _ = done.send(Ok(()));
                 }
                 Ok(Cmd::SetBaud(baud, done)) => {
@@ -516,7 +526,7 @@ impl Drop for SerialTransport {
             // An open that hangs must not hang the caller too: leave that
             // thread behind. It closes the port if it ever gets it.
             let limit = Instant::now().checked_add(REOPEN_CLOSING);
-            while self.reopening.load(Ordering::Relaxed) && !t.is_finished() {
+            while self.reopening.load(Ordering::Relaxed) > 0 && !t.is_finished() {
                 if limit.is_none_or(|l| Instant::now() >= l) {
                     return;
                 }
@@ -534,7 +544,18 @@ impl Transport for SerialTransport {
         // already in the channel.
         let (done, wait) = std_mpsc::channel();
         self.command(Cmd::SetBaud(baud, done))?;
-        wait.recv().map_err(|_| closed())??;
+        if self.reopening.load(Ordering::Relaxed) > 0 {
+            // This caller blocks, and the reopen before it may never return.
+            wait.recv_timeout(REOPEN_CLOSING).map_err(|e| match e {
+                std_mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the port is still being opened again",
+                ),
+                std_mpsc::RecvTimeoutError::Disconnected => closed(),
+            })??;
+        } else {
+            wait.recv().map_err(|_| closed())??;
+        }
         self.baud = baud;
         Ok(())
     }
@@ -552,7 +573,7 @@ impl Transport for SerialTransport {
             return Ok(None);
         };
         let (done, wait) = oneshot::channel();
-        self.reopening.store(true, Ordering::Relaxed);
+        self.reopening.fetch_add(1, Ordering::Relaxed);
         self.command(Cmd::Reopen(path.clone(), self.baud, done))?;
         Ok(Some(wait))
     }
@@ -780,9 +801,49 @@ mod tests {
 
     use super::{
         POLL, STALL, STALL_CLOSING, SerialTransport, TcpTransport, Transport, ftdi_unread_limit,
-        parse_tcp_port, partial_writes,
+        open_port, parse_tcp_port, partial_writes,
     };
     use crate::session::Session;
+
+    fn open_or_hang(path: &str, baud: u32) -> std::io::Result<Box<dyn SerialPort>> {
+        if path == "hangs" {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        open_port(path, baud)
+    }
+
+    /// A reopen that hangs behind one that worked holds up neither a rate
+    /// change nor the drop.
+    #[tokio::test]
+    async fn hanging_reopen_behind_a_good_one() {
+        let (_far, mut near) = TTYPort::pair().expect("pty pair");
+        near.set_timeout(POLL).expect("timeout");
+        let path = near.name().expect("pty name");
+        let mut link =
+            SerialTransport::with_opener(Box::new(near), 9600, open_or_hang).expect("transport");
+        link.limited = Some((path, 120));
+        let first = link
+            .renew()
+            .expect("renew")
+            .expect("a port that has a limit");
+        link.set_baud_rate(19200).expect("rate after a reopen");
+        first.await.expect("reopen").expect("port");
+
+        let given_up = link.renew().expect("renew");
+        drop(given_up);
+        link.limited = Some(("hangs".into(), 120));
+        let _hanging = link.renew().expect("renew");
+        std::thread::sleep(Duration::from_millis(500));
+        let start = Instant::now();
+        let err = link.set_baud_rate(9600).expect_err("rate during a reopen");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        drop(link);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     /// A read abandoned at its deadline leaves the link usable: the next
     /// read gets the bytes, writes still go out, and so does a rate change.
