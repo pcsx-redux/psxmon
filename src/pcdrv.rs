@@ -391,7 +391,8 @@ impl PcdrvServer {
         Ok(out)
     }
 
-    /// PClseek: whence 0 set, 1 current, 2 end; a negative result clamps to 0.
+    /// PClseek: whence 0 set, 1 current, 2 end. A position before the
+    /// start of the file is an error, and the old one stays.
     pub fn seek(&mut self, handle: i32, offset: i32, whence: u32) -> Result<i32, PcdrvError> {
         let Handle::File(f) = self.expect(handle)? else {
             return Err(PcdrvError::Unsupported("PClseek"));
@@ -402,7 +403,7 @@ impl PcdrvServer {
             2 => i64::try_from(f.file.metadata()?.len()).map_err(range)?,
             _ => 0,
         };
-        let pos = base.saturating_add(i64::from(offset)).max(0);
+        let pos = base.saturating_add(i64::from(offset));
         // The target gets the position back as an int.
         let result = i32::try_from(pos).map_err(range)?;
         f.pos = u64::try_from(pos).map_err(range)?;
@@ -485,7 +486,9 @@ mod tests {
         assert_eq!(s.seek(a, 2, 0).expect("seek set"), 2);
         assert_eq!(s.read(a, 3).expect("read"), b"234");
         assert_eq!(s.seek(a, -1, 2).expect("seek end"), 9);
-        assert_eq!(s.seek(a, -100, 1).expect("seek clamps"), 0);
+        assert!(matches!(s.seek(a, -100, 1), Err(PcdrvError::Range(_))));
+        assert_eq!(s.seek(a, 0, 1).expect("the old position"), 9);
+        assert_eq!(s.seek(a, 0, 0).expect("seek to the start"), 0);
         let b = s.create(b"B").expect("create B");
         assert!(matches!(s.write(b, b"123456"), Err(PcdrvError::Quota(_))));
         assert!(matches!(s.create(b"C"), Err(PcdrvError::Quota(_))));
