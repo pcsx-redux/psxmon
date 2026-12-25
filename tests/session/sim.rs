@@ -1334,6 +1334,15 @@ impl Program for JailProbe {
     }
 }
 
+/// Makes a PCDRV call on every resume, for ever.
+pub struct PcdrvForever;
+
+impl Program for PcdrvForever {
+    fn step(&mut self, m: &mut Machine) -> Step {
+        brk(m, 0x8001_0000, 0, PC_INIT)
+    }
+}
+
 pub struct Hang;
 
 impl Program for Hang {

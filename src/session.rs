@@ -1036,6 +1036,13 @@ impl<T: Transport> Session<T> {
                     }
                     if let Some(op) = code.pcdrv_op() {
                         self.serve_pcdrv(op, stop.epc, pcdrv.as_deref_mut()).await?;
+                        // Calls can follow each other without a pause.
+                        if Instant::now() >= deadline {
+                            return Ok(RunResult {
+                                stop: None,
+                                exit_code: None,
+                            });
+                        }
                         continue;
                     }
                 }

@@ -54,7 +54,7 @@ impl RateMeter {
 
 fn per_second(bytes: usize, over: Duration) -> Option<f64> {
     let s = over.as_secs_f64();
-    (s > 0.0).then(|| bytes as f64 / s)
+    (s > 0.0).then_some(bytes as f64 / s)
 }
 
 #[cfg(test)]
