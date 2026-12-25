@@ -347,6 +347,17 @@ async fn pcdrv_without_server_fails_calls() {
 }
 
 #[tokio::test]
+async fn the_deadline_holds_during_steady_pcdrv_calls() {
+    let (mut s, _) = attach(SimConfig::default(), Box::new(PcdrvForever)).await;
+    s.run(0x8001_0000, 0, 0x801f_fff0).await.expect("RUN");
+    let r = tokio::time::timeout(Duration::from_secs(20), run_until_stop(&mut s, 1, None))
+        .await
+        .expect("no end after the deadline");
+    assert!(r.stop.is_none());
+    assert_eq!(r.exit_code, None);
+}
+
+#[tokio::test]
 async fn pcdrv_jail_refuses_escape() {
     let outer = tempfile::tempdir().expect("tempdir");
     let base = outer.path().join("jail");
