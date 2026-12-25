@@ -271,6 +271,23 @@ pub fn picture(vram: &[u8], x: u32, y: u32, mode: &Mode) -> Vec<u8> {
     out
 }
 
+/// Decode the pixels of a VRAM region to RGB8: 24-bit ones are RGB8 already,
+/// of 16-bit ones the mask bit is ignored.
+#[must_use]
+pub fn region(raw: &[u8], depth24: bool) -> Vec<u8> {
+    if depth24 {
+        return raw.to_vec();
+    }
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|&p| {
+            let p = u16::from_le_bytes(p);
+            [expand5(p), expand5(p >> 5), expand5(p >> 10)]
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -757,10 +757,41 @@ impl<T: Transport> Session<T> {
 
     pub async fn read_mem(&mut self, addr: u32, len: u32) -> Result<Vec<u8>> {
         self.send(READ_MEM, &u32_words(&[addr, len])).await?;
-        let want = to_usize(len)?;
+        self.data(to_usize(len)?, || format!("READ_MEM at 0x{addr:08x}"))
+            .await
+    }
+
+    /// The pixels of a VRAM region, 2 bytes each, row by row, from a halted
+    /// program that has [`CAP_VRAM`].
+    pub async fn read_vram(&mut self, x: u16, y: u16, w: u16, h: u16) -> Result<Vec<u8>> {
+        self.send(READ_VRAM, &[x, y, w, h]).await?;
+        let want = usize::from(w)
+            .saturating_mul(usize::from(h))
+            .saturating_mul(2);
+        self.data(want, || format!("READ_VRAM {w}x{h} at {x},{y}"))
+            .await
+    }
+
+    /// The region on display, for [`Session::read_vram`], and GPUSTAT.
+    pub async fn get_display(&mut self) -> Result<([u16; 4], u32)> {
+        self.send(GET_DISPLAY, &[]).await?;
+        let d = self.data(12, || "GET_DISPLAY".into()).await?;
+        let word = |i: usize| {
+            u16::from_le_bytes([
+                d.get(i).copied().unwrap_or(0),
+                d.get(i.wrapping_add(1)).copied().unwrap_or(0),
+            ])
+        };
+        let stat = u32::from(word(8)) | u32::from(word(10)) << 16;
+        Ok(([word(0), word(2), word(4), word(6)], stat))
+    }
+
+    /// DATA frames until there are `want` bytes. After a bad one the others
+    /// are still waited for: the monitor reads the next command after them.
+    async fn data(&mut self, want: usize, what: impl Fn() -> String) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(want);
+        let mut good = true;
         loop {
-            let what = || format!("READ_MEM at 0x{addr:08x}");
             let f = match self
                 .wait_frame(&[DATA, ERROR], deadline_after(BULK))
                 .await?
@@ -772,14 +803,22 @@ impl<T: Transport> Session<T> {
                         code: f.words.first().copied().unwrap_or(0),
                     });
                 }
-                Some(f) if !f.ok => return Err(SessionError::Checksum(what())),
                 Some(f) => f,
             };
-            let n = to_usize(word_u32(&f.words, 0))?;
+            good &= f.ok;
+            let n = if f.ok {
+                to_usize(word_u32(&f.words, 0))?
+            } else {
+                f.words.len().saturating_sub(2).saturating_mul(2)
+            };
             out.extend(words_to_bytes(&f.words, 2, n));
             // len 0 is answered by one empty DATA frame.
             if out.len() >= want {
-                return Ok(out);
+                return if good {
+                    Ok(out)
+                } else {
+                    Err(SessionError::Checksum(what()))
+                };
             }
         }
     }

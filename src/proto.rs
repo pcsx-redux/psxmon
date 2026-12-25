@@ -32,6 +32,8 @@ pub const CONT: u16 = 0x0a;
 pub const STOP: u16 = 0x0b;
 pub const STEP: u16 = 0x0c;
 pub const SET_BAUD: u16 = 0x0d;
+pub const READ_VRAM: u16 = 0x0e;
+pub const GET_DISPLAY: u16 = 0x0f;
 
 // PS1 -> host.
 pub const ACK: u16 = 0x40;
@@ -63,6 +65,9 @@ pub const CAP_PIPELINE: u16 = 0x0008;
 /// optional features word decides whether it keeps kicking while the target
 /// runs.
 pub const CAP_WATCHDOG: u16 = 0x0010;
+/// `MON_CAP_VRAM`: [`READ_VRAM`] and [`GET_DISPLAY`]. Only a program with
+/// psyqo's own monitor sets it, when it registers the VRAM capture.
+pub const CAP_VRAM: u16 = 0x0020;
 
 /// RUN features word, bit 0: keep the watchdog kicked while the target runs.
 /// A RUN without the word gets it set.

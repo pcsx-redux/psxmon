@@ -15,11 +15,12 @@ use psxmon::crash::{self, Symbols};
 use psxmon::gdb::MonTarget;
 use psxmon::pcdrv::{NetPolicy, PcdrvServer, Quota, parse_net_target};
 use psxmon::proto::{
-    self, CAP_LZ4, CAP_SLOT, CAP_STOP, CAP_WATCHDOG, HELLO, STOP_EXIT, STOP_FAULT,
+    self, CAP_LZ4, CAP_SLOT, CAP_STOP, CAP_VRAM, CAP_WATCHDOG, HELLO, STOP, STOP_EXIT, STOP_FAULT,
+    STOP_INTERRUPT,
 };
 use psxmon::rate::RateMeter;
 use psxmon::screen;
-use psxmon::session::{LoadOptions, Session, deadline_after};
+use psxmon::session::{LoadOptions, Session, SessionError, deadline_after};
 use psxmon::transport::{self, parse_tcp_port};
 use psxmon::{
     AtconsTransport, SerialTransport, TcpTransport, Transport, atcons, bios, exe, h2700, iso, lz4,
@@ -123,6 +124,18 @@ struct RunArgs {
     /// the program runs. Without it the monitor uses its default (kicked).
     #[arg(long, value_name = "N")]
     features: Option<u16>,
+    /// Take a picture of the running program, as the `screenshot` command
+    /// does, and let it go on.
+    #[arg(long, value_name = "FILE", conflicts_with = "detach")]
+    screenshot: Option<PathBuf>,
+    /// Seconds after the start of the program at which --screenshot takes it.
+    #[arg(
+        long,
+        value_name = "SECS",
+        requires = "screenshot",
+        default_value_t = 5.0
+    )]
+    screenshot_at: f64,
 }
 
 #[derive(Args)]
@@ -212,6 +225,18 @@ enum Cmd {
         #[command(flatten)]
         link: Link,
     },
+    /// Take a picture of a running program, as a PNG, and let it go on. For
+    /// programs that have psyqo's own monitor, with Monitor::registerStop()
+    /// and Monitor::registerVRAMCapture(), after takeOverKernel().
+    Screenshot {
+        #[arg(short, long, value_name = "FILE", default_value = "screenshot.png")]
+        output: PathBuf,
+        /// All of the VRAM, 1024x512 as 16-bit pixels, instead of the display.
+        #[arg(long)]
+        vram: bool,
+        #[command(flatten)]
+        link: Link,
+    },
     /// Write a file into target memory.
     Write {
         #[arg(value_parser = parse_u32)]
@@ -289,6 +314,9 @@ const FOREVER_SLICE: Duration = Duration::from_secs(3600);
 
 /// How long to PING at each rate other than --baud before trying the next.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
+/// How long a running program gets to stop for --screenshot: it looks for a
+/// STOP once per frame, or after the PCDRV call it is in.
+const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// How long to wait for a HELLO pending on the ATCONS card before PINGing.
 const HELLO_WAIT: Duration = Duration::from_millis(300);
@@ -440,6 +468,9 @@ fn describe_caps(caps: u16) -> String {
     if caps & CAP_WATCHDOG != 0 {
         names.push("watchdog");
     }
+    if caps & CAP_VRAM != 0 {
+        names.push("vram");
+    }
     format!(
         "0x{caps:04x} ({})",
         if names.is_empty() {
@@ -516,6 +547,14 @@ fn pcdrv_server(
     Ok(Some(server))
 }
 
+/// The picture `run --screenshot` still has to take.
+struct Shot {
+    path: PathBuf,
+    /// When to send STOP, or once that is done, to say that nothing came of it.
+    next: tokio::time::Instant,
+    asked: bool,
+}
+
 async fn run(args: RunArgs) -> Result<ExitCode> {
     let RunArgs {
         file,
@@ -530,6 +569,8 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         detach,
         elf,
         features,
+        screenshot,
+        screenshot_at,
     } = args;
     // --timeout 0 is the fire-and-forget case, the same as --detach.
     let detach = detaches(detach, timeout);
@@ -537,6 +578,11 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     let lz4 = !no_lz4;
     if max_match < 7 {
         bail!("--max-match must be at least 7");
+    }
+    let limit = timeout.map(|t| seconds(t, "--timeout")).transpose()?;
+    let shot_after = seconds(screenshot_at, "--screenshot-at")?;
+    if screenshot.is_some() && limit.is_some_and(|limit| limit <= shot_after) {
+        bail!("--screenshot-at {screenshot_at} is not before the end of --timeout");
     }
     let image = exe::load(&file).with_context(|| format!("loading {}", file.display()))?;
     let syms = symbols(elf.as_deref(), &file)?;
@@ -620,7 +666,6 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         );
     }
     s.set_console(Some(stdout_console()));
-    let limit = timeout.map(|t| seconds(t, "--timeout")).transpose()?;
     s.run_with_features(image.pc, image.gp, image.sp, features)
         .await?;
     if detach {
@@ -630,11 +675,48 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
         eprintln!("psxmon: started, target running (detached)");
         return Ok(ExitCode::SUCCESS);
     }
+    let mut end = limit.map(deadline_after);
+    let mut shot = screenshot.map(|path| Shot {
+        path,
+        next: deadline_after(shot_after),
+        asked: false,
+    });
     let result = loop {
-        let deadline = deadline_after(limit.unwrap_or(FOREVER_SLICE));
-        let r = s.run_until_stop(deadline, server.as_mut()).await?;
-        if r.stop.is_some() || limit.is_some() {
+        let deadline = end.unwrap_or_else(|| deadline_after(FOREVER_SLICE));
+        let wake = shot.as_ref().map_or(deadline, |s| deadline.min(s.next));
+        let r = s.run_until_stop(wake, server.as_mut()).await?;
+        if let Some(stop) = &r.stop {
+            // The stop can come late: the program may have been busy.
+            match shot.take_if(|s| s.asked && stop.reason == STOP_INTERRUPT) {
+                Some(shot) => {
+                    end_console_line();
+                    let stopped = tokio::time::Instant::now();
+                    if let Err(e) = take_screenshot(&mut s, &shot.path, false).await {
+                        eprintln!("psxmon: no screenshot: {e:#}");
+                    }
+                    s.cont().await?;
+                    // The program did not run meanwhile.
+                    end = end.and_then(|end| end.checked_add(stopped.elapsed()));
+                    continue;
+                }
+                None => break r,
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if end.is_some_and(|end| now >= end) {
             break r;
+        }
+        if let Some(shot) = shot.as_mut().filter(|s| now >= s.next) {
+            if shot.asked {
+                eprintln!(
+                    "psxmon: no screenshot yet: the program does not stop, see psyqo::Monitor::registerStop()"
+                );
+                shot.next = deadline_after(FOREVER_SLICE);
+            } else {
+                s.send(STOP, &[]).await?;
+                shot.asked = true;
+                shot.next = deadline_after(STOP_WAIT);
+            }
         }
     };
     if let Some(sv) = server.as_mut() {
@@ -1080,6 +1162,52 @@ async fn getscreen(output: Option<PathBuf>, link: Link) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The display, or all of the VRAM, of a halted program to a PNG.
+async fn take_screenshot(s: &mut MonSession, output: &Path, vram: bool) -> Result<()> {
+    // The monitor in the program has its own capabilities.
+    if !s.ping(PROBE_WAIT, &[]).await? {
+        bail!("no PONG from the program");
+    }
+    if s.caps & CAP_VRAM == 0 {
+        bail!("the program does not offer its VRAM, see psyqo::Monitor::registerVRAMCapture()");
+    }
+    let ([x, y, w, h], stat) = if vram {
+        ([0, 0, 1024, 512], 0)
+    } else {
+        s.get_display().await?
+    };
+    let depth24 = screen::Mode::from_gpustat(stat).depth24;
+    let raw = s.read_vram(x, y, w, h).await?;
+    let width = u32::from(w);
+    let size = Crop {
+        w: if depth24 {
+            width.wrapping_mul(2) / 3
+        } else {
+            width
+        },
+        h: u32::from(h),
+        x: 0,
+        y: 0,
+    };
+    write_png(output, &screen::region(&raw, depth24), size)?;
+    eprintln!("psxmon: {}x{} to {}", size.w, size.h, output.display());
+    Ok(())
+}
+
+/// `screenshot`: attaching stops a program that looks for a STOP, since the
+/// first byte of a PING is one to it.
+async fn screenshot(output: &Path, vram: bool, link: Link) -> Result<ExitCode> {
+    let mut s = attach(&link).await?;
+    let taken = take_screenshot(&mut s, output, vram).await;
+    // Whatever came of it, the program goes on. After a crash it can't.
+    match s.cont().await {
+        Err(SessionError::Monitor { .. }) => {}
+        r => r?,
+    }
+    taken?;
+    Ok(ExitCode::SUCCESS)
+}
+
 /// `screen.png` -> `screen-alt1.png`.
 fn alt_path(output: &Path, i: usize) -> PathBuf {
     let stem = output
@@ -1177,6 +1305,7 @@ async fn dispatch(cmd: Cmd) -> Result<ExitCode> {
             output,
             link,
         } => dump(addr, len, output, link).await,
+        Cmd::Screenshot { output, vram, link } => screenshot(&output, vram, link).await,
         Cmd::Getvram {
             output,
             png,

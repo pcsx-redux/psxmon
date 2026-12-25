@@ -20,7 +20,7 @@ binary is a thin command line on top of it.
                       [--lz4 | --no-lz4] [--max-match 128] [--pcdrv DIR]
                       [--pcdrv-net [--pcdrv-net-allow HOST:PORT]...]
                       [--timeout SECS] [--detach] [--elf FILE] [--features N]
-                      [-v]
+                      [--screenshot FILE [--screenshot-at SECS]] [-v]
     psxmon gdb [<file>] --port DEV [--baud 115200] [--fast-reload RELOAD]
                         [--listen 127.0.0.1:3333] [--no-lz4] [--pcdrv DIR]
                         [--pcdrv-net [--pcdrv-net-allow HOST:PORT]...]
@@ -30,6 +30,7 @@ binary is a thin command line on top of it.
     psxmon dump <addr> <len> -o FILE --port DEV
     psxmon write <addr> <file> --port DEV
     psxmon getvram [-o FILE] [--png [--crop WxH+X+Y] | --screen] --port DEV
+    psxmon screenshot [-o FILE] [--vram] --port DEV
     psxmon h2700-reset [--mode 7] [--port atcons[:BASE]] [--no-connect]
                        [--console SECS]
     psxmon patch-h2700 <stock> <monitor> -o FILE
@@ -119,6 +120,14 @@ or `0x` hex.
   time and one of the three files held it 83% of the time. Triple buffering,
   games that draw into the shown buffer, and 24-bit movies are where it
   misses.
+- `screenshot` takes a picture of a running program: what is on display, or
+  with `--vram` all of the VRAM. The program stops between two frames for as
+  long as the transfer takes, about 14 seconds for 320x240 at 115200 baud,
+  and goes on; so does one that was already stopped. `run --screenshot FILE`
+  does the same some seconds after the start. This is for psyqo programs
+  that have their own monitor: they call `Monitor::registerStop()` and
+  `Monitor::registerVRAMCapture()` beside `Monitor::install()`, and take over
+  the kernel.
 - `patch-h2700` builds a flash image for the H2700 from the OpenBIOS
   monitor ELF and STOCK, either a dump of the cart's own 512 KiB flash or
   the FLASH27 kit's `H2700.IMG` (patched in place, same length, only its
