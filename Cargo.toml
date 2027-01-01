@@ -33,7 +33,7 @@ libc = "0.2"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Media", "Win32_System_Console"] }
 
 [dev-dependencies]
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 tempfile = "3"
 
 [lints.clippy]
