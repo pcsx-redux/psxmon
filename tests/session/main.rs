@@ -17,7 +17,7 @@ use std::time::Duration;
 use psxmon::exe;
 use psxmon::pcdrv::{PcdrvServer, Quota};
 use psxmon::proto::*;
-use psxmon::session::{LoadOptions, Session, deadline_after};
+use psxmon::session::{LoadOptions, Session, SessionError, deadline_after};
 use psxmon::{MemTransport, Transport};
 use sim::*;
 use tokio::io::AsyncWriteExt;
@@ -487,6 +487,33 @@ async fn attach_finds_a_monitor_left_at_230400() {
         )
         .await;
     assert_eq!(none.expect("attach runs"), None);
+}
+
+#[tokio::test]
+async fn vram_and_display() {
+    let cfg = SimConfig {
+        caps: CAP_STOP | CAP_VRAM,
+        ..Default::default()
+    };
+    let (mut s, _) = attach(cfg, Box::new(Hang)).await;
+    let (region, stat) = s.get_display().await.expect("GET_DISPLAY");
+    assert_eq!((region, stat), ([0, 256, 552, 240], sim::SIM_GPUSTAT));
+    // Several DATA frames, and an odd number of pixels.
+    let raw = s.read_vram(3, 5, 101, 83).await.expect("READ_VRAM");
+    let want: Vec<u8> = (0..83)
+        .flat_map(|dy| (0..101).flat_map(move |dx| sim::vram_pixel(3 + dx, 5 + dy).to_le_bytes()))
+        .collect();
+    assert_eq!(raw, want);
+    // Any other monitor refuses.
+    let (mut s, _) = attach(SimConfig::default(), Box::new(Hang)).await;
+    assert!(matches!(
+        s.read_vram(0, 0, 1, 1).await,
+        Err(SessionError::Monitor { code: 1, .. })
+    ));
+    assert!(matches!(
+        s.get_display().await,
+        Err(SessionError::Monitor { code: 1, .. })
+    ));
 }
 
 #[tokio::test]

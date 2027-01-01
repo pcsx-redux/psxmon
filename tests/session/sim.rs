@@ -484,6 +484,28 @@ impl Sim {
                 self.send_frame(PONG, &p).await;
             }
             READ_MEM => self.read_mem(word_u32(w, 0), word_u32(w, 2)).await,
+            READ_VRAM if self.cfg.caps & CAP_VRAM != 0 => {
+                let arg = |i: usize| w.get(i).copied().unwrap_or(0);
+                let bytes: Vec<u8> = (0..arg(3))
+                    .flat_map(|dy| {
+                        (0..arg(2)).flat_map(move |dx| {
+                            vram_pixel(arg(0).wrapping_add(dx), arg(1).wrapping_add(dy))
+                                .to_le_bytes()
+                        })
+                    })
+                    .collect();
+                for part in bytes.chunks(8192) {
+                    let mut payload = u32_words(&[u32::try_from(part.len()).expect("8 KiB")]);
+                    payload.extend(bytes_to_words(part));
+                    self.send_frame(DATA, &payload).await;
+                }
+            }
+            GET_DISPLAY if self.cfg.caps & CAP_VRAM != 0 => {
+                let mut payload = u32_words(&[12]);
+                payload.extend([0, 256, 552, 240]);
+                payload.extend(u32_words(&[SIM_GPUSTAT]));
+                self.send_frame(DATA, &payload).await;
+            }
             GET_REGS => {
                 let regs: Vec<u32> = (0..NUM_REGS)
                     .map(|i| {
@@ -1146,6 +1168,14 @@ impl Program for Interp {
         }
         Step::Hang
     }
+}
+
+/// GPUSTAT of a 368x240 display with 24-bit pixels.
+pub const SIM_GPUSTAT: u32 = 0x1421_0000;
+
+/// What the simulated VRAM holds.
+pub fn vram_pixel(x: u16, y: u16) -> u16 {
+    y.wrapping_mul(1024).wrapping_add(x).wrapping_mul(13)
 }
 
 /// Start a sim on a fresh in-memory link; returns the host end, at 115200.
