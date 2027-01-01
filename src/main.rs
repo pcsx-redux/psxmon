@@ -552,7 +552,16 @@ struct Shot {
     path: PathBuf,
     /// When to send STOP, or once that is done, to say that nothing came of it.
     next: tokio::time::Instant,
-    asked: bool,
+    /// Set once STOP is sent: how long the run goes on for it at least. A STOP
+    /// answered after the end would leave the program stopped.
+    asked: Option<tokio::time::Instant>,
+}
+
+/// When the run ends: at the end of --timeout, or with the wait for the stop
+/// that --screenshot has asked for.
+fn run_end(end: Option<tokio::time::Instant>, shot: Option<&Shot>) -> Option<tokio::time::Instant> {
+    let asked = shot.and_then(|s| s.asked);
+    end.map(|end| asked.map_or(end, |asked| end.max(asked)))
 }
 
 async fn run(args: RunArgs) -> Result<ExitCode> {
@@ -679,15 +688,15 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
     let mut shot = screenshot.map(|path| Shot {
         path,
         next: deadline_after(shot_after),
-        asked: false,
+        asked: None,
     });
     let result = loop {
-        let deadline = end.unwrap_or_else(|| deadline_after(FOREVER_SLICE));
+        let deadline = run_end(end, shot.as_ref()).unwrap_or_else(|| deadline_after(FOREVER_SLICE));
         let wake = shot.as_ref().map_or(deadline, |s| deadline.min(s.next));
         let r = s.run_until_stop(wake, server.as_mut()).await?;
         if let Some(stop) = &r.stop {
             // The stop can come late: the program may have been busy.
-            match shot.take_if(|s| s.asked && stop.reason == STOP_INTERRUPT) {
+            match shot.take_if(|s| s.asked.is_some() && stop.reason == STOP_INTERRUPT) {
                 Some(shot) => {
                     end_console_line();
                     let stopped = tokio::time::Instant::now();
@@ -703,20 +712,20 @@ async fn run(args: RunArgs) -> Result<ExitCode> {
             }
         }
         let now = tokio::time::Instant::now();
-        if end.is_some_and(|end| now >= end) {
-            break r;
-        }
         if let Some(shot) = shot.as_mut().filter(|s| now >= s.next) {
-            if shot.asked {
+            if shot.asked.is_some() {
                 eprintln!(
                     "psxmon: no screenshot yet: the program does not stop, see psyqo::Monitor::registerStop()"
                 );
                 shot.next = deadline_after(FOREVER_SLICE);
             } else {
                 s.send(STOP, &[]).await?;
-                shot.asked = true;
                 shot.next = deadline_after(STOP_WAIT);
+                shot.asked = Some(shot.next);
             }
+        }
+        if run_end(end, shot.as_ref()).is_some_and(|end| now >= end) {
+            break r;
         }
     };
     if let Some(sv) = server.as_mut() {
