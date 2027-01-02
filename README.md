@@ -166,6 +166,12 @@ more than one Pico-Dev, does.
 A monitor left at a faster rate is not found this way; pass `--port`.
 Other adapters (CP210x, PL2303, CH340) need `--port`.
 
+An FTDI chip holds back what it received for up to 16 ms, its latency timer,
+and every PCDRV call waits for that. On Linux psxmon sets the timer to 1 ms
+when it opens the port; it stays so until the cable is unplugged. On Windows
+set it yourself: Device Manager, the port's properties, Port Settings,
+Advanced, Latency Timer.
+
 For PCSX-Redux, turn on its SIO1 server in raw mode and connect to it:
 
     psxmon run prog.ps-exe --port tcp:127.0.0.1:6699
