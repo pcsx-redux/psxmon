@@ -196,6 +196,51 @@ fn partial_writes(port: &serialport::TTYPort) -> io::Result<()> {
     Ok(())
 }
 
+/// Ask the driver to hand over what arrives without waiting for more. An FTDI
+/// chip keeps a packet that isn't full for its latency timer, 16 ms on Linux
+/// unless asked otherwise, and every PCDRV call ends in such a packet. Drivers
+/// without the setting refuse and work as before. It stays on the port, as
+/// `setserial low_latency` does, until the cable is unplugged.
+#[cfg(target_os = "linux")]
+fn low_latency(port: &serialport::TTYPort) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const ASYNC_LOW_LATENCY: libc::c_int = 1 << 13;
+    /// `struct serial_struct` of linux/serial.h.
+    #[repr(C)]
+    struct SerialStruct {
+        kind: libc::c_int,
+        line: libc::c_int,
+        port: libc::c_uint,
+        irq: libc::c_int,
+        flags: libc::c_int,
+        rest: [usize; 8],
+    }
+    let mut s = SerialStruct {
+        kind: 0,
+        line: 0,
+        port: 0,
+        irq: 0,
+        flags: 0,
+        rest: [0; 8],
+    };
+    let fd = port.as_raw_fd();
+    // SAFETY: both calls get a struct at least as large as the kernel's, and
+    // `port` keeps the descriptor open.
+    unsafe {
+        if libc::ioctl(fd, libc::TIOCGSERIAL, &mut s) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if s.flags & ASYNC_LOW_LATENCY != 0 {
+            return Ok(());
+        }
+        s.flags |= ASYNC_LOW_LATENCY;
+        if libc::ioctl(fd, libc::TIOCSSERIAL, &s) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Opens the named port at a rate.
 type Opener = fn(&str, u32) -> io::Result<Box<dyn SerialPort>>;
 
@@ -210,6 +255,11 @@ fn open_port(path: &str, baud: u32) -> io::Result<Box<dyn SerialPort>> {
         .map_err(io::Error::from)?;
     #[cfg(unix)]
     partial_writes(&port)?;
+    #[cfg(target_os = "linux")]
+    match low_latency(&port) {
+        Ok(()) => link_log("low latency: set"),
+        Err(e) => link_log(&format!("low latency: refused ({e})")),
+    }
     let mut port: Box<dyn SerialPort> = Box::new(port);
     link_log(&format!("opened {path} at {baud} baud"));
     raise_modem_lines(&mut port, "after open");
